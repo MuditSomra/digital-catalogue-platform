@@ -1,20 +1,18 @@
 "use client";
 
-import React, { useState, useEffect, useCallback, useRef } from "react";
+import React, { useState, useEffect, useLayoutEffect, useCallback, useRef } from "react";
 import {
   X,
-  Maximize2,
-  Minimize2,
   Package,
   Sun,
   Moon,
   RotateCcw,
-  RotateCw,
+  RotateCwSquare,
   Play,
 } from "lucide-react";
 import { getOptimizedImageUrl, IMAGE_PROFILES } from "@/lib/cloudinary-url";
 import {
-  BOUNDARY_MAX_RESISTANCE_PX,
+  PRESENTATION_BOUNDARY_MAX_RESISTANCE_PX,
   PRESENTATION_MAX_VERTICAL_ELASTIC_PX,
   TAP_MAX_MOVEMENT_PX,
   canCarouselSwipe,
@@ -24,6 +22,8 @@ import {
   mapDeltaForRotation,
   mapPointForRotation,
   prefersReducedMotion,
+  resolvePresentationOrientation,
+  type PresentationOrientationPreference,
 } from "@/lib/gallery-gestures";
 import type { CatalogueProductItem } from "@/types";
 
@@ -68,10 +68,11 @@ export function PresentationModeModal({
   onMediaIndexChange,
 }: PresentationModeModalProps) {
   const [currentMediaIndex, setCurrentMediaIndex] = useState(0);
-  const [isFullscreen, setIsFullscreen] = useState(false);
   const [isDarkTheme, setIsDarkTheme] = useState(defaultTheme === "dark");
   const [isZoomed, setIsZoomed] = useState(false);
-  const [isManuallyRotated, setIsManuallyRotated] = useState(false);
+  const [isMediaMenuOpen, setIsMediaMenuOpen] = useState(false);
+  const [orientationPreference, setOrientationPreference] =
+    useState<PresentationOrientationPreference>("auto");
   const [viewportSize, setViewportSize] = useState<{ width: number; height: number }>({
     width: 0,
     height: 0,
@@ -123,13 +124,20 @@ export function PresentationModeModal({
 
   // Orientation & scroll preservation refs
   const savedScrollYRef = useRef<number>(0);
-  const isManuallyRotatedRef = useRef(false);
-  const prevPhysicalLandscapeRef = useRef<boolean | null>(null);
+  const isRotated90Ref = useRef(false);
+  const wasOpenRef = useRef(false);
+  const prevProductIdRef = useRef<string | null>(null);
   const currentMediaIndexRef = useRef(0);
 
-  useEffect(() => {
-    isManuallyRotatedRef.current = isManuallyRotated;
-  }, [isManuallyRotated]);
+  const { isEffectiveLandscape, isRotated90 } = resolvePresentationOrientation({
+    viewportWidth: viewportSize.width,
+    viewportHeight: viewportSize.height,
+    preference: orientationPreference,
+  });
+
+  useLayoutEffect(() => {
+    isRotated90Ref.current = isRotated90;
+  }, [isRotated90]);
 
   useEffect(() => {
     currentMediaIndexRef.current = currentMediaIndex;
@@ -365,24 +373,36 @@ export function PresentationModeModal({
     applyTrackTransformImmediate(0, 0);
   }, [cancelTrackSpring, applyTrackTransformImmediate]);
 
-  // Synchronize initial index, theme, rotation, and focus when opening/switching products
+  // Synchronize initial index, theme, rotation preference, and focus ONLY on open/close/product change
   useEffect(() => {
-    if (isOpen) {
-      previousActiveElementRef.current = document.activeElement as HTMLElement | null;
-      const safeInitial = Math.max(0, Math.min(Math.max(0, totalItems - 1), initialMediaIndex));
-      currentMediaIndexRef.current = safeInitial;
-      setCurrentMediaIndex(safeInitial);
-      setIsDarkTheme(defaultTheme === "dark");
-      setIsManuallyRotated(false);
-      isManuallyRotatedRef.current = false;
-      const w = window.innerWidth;
-      const h = window.innerHeight;
-      setViewportSize({ width: w, height: h });
-      prevPhysicalLandscapeRef.current = w > h;
-    } else {
-      setIsManuallyRotated(false);
-      isManuallyRotatedRef.current = false;
+    const justOpened = isOpen && !wasOpenRef.current;
+    const switchedProductWhileOpen =
+      isOpen && prevProductIdRef.current !== null && prevProductIdRef.current !== product.id;
+
+    wasOpenRef.current = isOpen;
+    prevProductIdRef.current = product.id;
+
+    if (!isOpen) {
+      setOrientationPreference("auto");
+      setIsMediaMenuOpen(false);
+      isRotated90Ref.current = false;
+      resetZoom(false);
+      resetTrackAndGestures();
+      return;
     }
+
+    if (!justOpened && !switchedProductWhileOpen) {
+      return;
+    }
+
+    previousActiveElementRef.current = document.activeElement as HTMLElement | null;
+    const safeInitial = Math.max(0, Math.min(Math.max(0, totalItems - 1), initialMediaIndex));
+    currentMediaIndexRef.current = safeInitial;
+    setCurrentMediaIndex(safeInitial);
+    setIsDarkTheme(defaultTheme === "dark");
+    setOrientationPreference("auto");
+    setIsMediaMenuOpen(false);
+    setViewportSize({ width: window.innerWidth, height: window.innerHeight });
     resetZoom(false);
     resetTrackAndGestures();
   }, [isOpen, product.id, defaultTheme, initialMediaIndex, totalItems, resetZoom, resetTrackAndGestures]);
@@ -395,9 +415,9 @@ export function PresentationModeModal({
     applyTrackTransformImmediate(0, 0);
   }, [currentMediaIndex, resetZoom, cancelTrackSpring, applyTrackTransformImmediate]);
 
-  // Auto-scroll active thumbnail into view without triggering page scroll
+  // Auto-scroll active thumbnail into view when portrait thumbnail strip is visible
   useEffect(() => {
-    if (!isOpen || !hasMultiple) return;
+    if (!isOpen || !hasMultiple || isEffectiveLandscape) return;
     const btn = thumbButtonRefs.current[currentMediaIndex];
     if (btn && typeof btn.scrollIntoView === "function") {
       btn.scrollIntoView({
@@ -406,7 +426,7 @@ export function PresentationModeModal({
         block: "nearest",
       });
     }
-  }, [isOpen, hasMultiple, currentMediaIndex]);
+  }, [isOpen, hasMultiple, isEffectiveLandscape, currentMediaIndex]);
 
   // Lock background scroll, capture/restore scroll & focus, manage fullscreen & viewport rotation
   useEffect(() => {
@@ -416,20 +436,11 @@ export function PresentationModeModal({
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
 
-    const el = document.documentElement;
-    if (el.requestFullscreen) {
-      el.requestFullscreen()
-        .then(() => setIsFullscreen(true))
-        .catch(() => {});
-    }
-
     const handleFullscreenChange = () => {
-      const active = Boolean(document.fullscreenElement);
-      setIsFullscreen(active);
       const curr = zoomStateRef.current;
       const clamped = clampTranslation(curr.x, curr.y, curr.scale);
       scheduleZoomTransform(curr.scale, clamped.x, clamped.y);
-      if (!active && Math.abs(window.scrollY - savedScrollYRef.current) > 1) {
+      if (!document.fullscreenElement && Math.abs(window.scrollY - savedScrollYRef.current) > 1) {
         window.scrollTo(0, savedScrollYRef.current);
       }
     };
@@ -437,19 +448,12 @@ export function PresentationModeModal({
     const handleViewportResize = () => {
       const w = window.innerWidth;
       const h = window.innerHeight;
-      setViewportSize({ width: w, height: h });
+      setViewportSize((prev) => (prev.width === w && prev.height === h ? prev : { width: w, height: h }));
 
-      // Avoid double rotation when user physically rotates device orientation
-      const nowLandscape = w > h;
-      if (
-        prevPhysicalLandscapeRef.current !== null &&
-        prevPhysicalLandscapeRef.current !== nowLandscape &&
-        isManuallyRotatedRef.current
-      ) {
-        isManuallyRotatedRef.current = false;
-        setIsManuallyRotated(false);
+      // Avoid interrupting an active gesture or prematurely cancelling track offsets
+      if (isCarouselDraggingRef.current || isPinchingRef.current || isPanningRef.current) {
+        return;
       }
-      prevPhysicalLandscapeRef.current = nowLandscape;
 
       cancelTrackSpring();
       applyTrackTransformImmediate(0, 0);
@@ -509,8 +513,9 @@ export function PresentationModeModal({
   const handleExit = useCallback(() => {
     resetZoom(false);
     resetTrackAndGestures();
-    setIsManuallyRotated(false);
-    isManuallyRotatedRef.current = false;
+    setOrientationPreference("auto");
+    setIsMediaMenuOpen(false);
+    isRotated90Ref.current = false;
     if (document.fullscreenElement && document.exitFullscreen) {
       document.exitFullscreen().catch(() => {});
     }
@@ -550,7 +555,11 @@ export function PresentationModeModal({
       if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
         e.preventDefault();
         handlePrev();
-      } else if (e.key === "ArrowRight" || e.key === "ArrowDown" || e.key === " ") {
+      } else if (
+        e.key === "ArrowRight" ||
+        e.key === "ArrowDown" ||
+        (e.key === " " && !(e.target instanceof HTMLVideoElement))
+      ) {
         e.preventDefault();
         handleNext();
       } else if (e.key === "Escape") {
@@ -628,7 +637,7 @@ export function PresentationModeModal({
       const centerY = rect.top + rect.height / 2;
       const rawOffsetX = (t1.clientX + t2.clientX) / 2 - centerX;
       const rawOffsetY = (t1.clientY + t2.clientY) / 2 - centerY;
-      return mapPointForRotation(rawOffsetX, rawOffsetY, isManuallyRotatedRef.current);
+      return mapPointForRotation(rawOffsetX, rawOffsetY, isRotated90Ref.current);
     };
 
     const initPinchFromTouches = (t1: Touch, t2: Touch) => {
@@ -740,7 +749,7 @@ export function PresentationModeModal({
           const localDelta = mapDeltaForRotation(
             t.clientX - panStartPointRef.current.x,
             t.clientY - panStartPointRef.current.y,
-            isManuallyRotatedRef.current
+            isRotated90Ref.current
           );
           const clamped = clampTranslation(
             panStartTranslateRef.current.x + localDelta.x,
@@ -760,7 +769,7 @@ export function PresentationModeModal({
           const localDelta = mapDeltaForRotation(
             t.clientX - carouselStartRawRef.current.x,
             t.clientY - carouselStartRawRef.current.y,
-            isManuallyRotatedRef.current
+            isRotated90Ref.current
           );
           const rawDragX = carouselBaseOffsetRef.current.x + localDelta.x;
           const rawDragY = carouselBaseOffsetRef.current.y + localDelta.y;
@@ -769,7 +778,7 @@ export function PresentationModeModal({
             dy: rawDragY,
             currentIndex: currentMediaIndexRef.current,
             totalItems,
-            maxBoundaryResistance: BOUNDARY_MAX_RESISTANCE_PX,
+            maxBoundaryResistance: PRESENTATION_BOUNDARY_MAX_RESISTANCE_PX,
             maxVerticalElastic: PRESENTATION_MAX_VERTICAL_ELASTIC_PX,
           });
           lastDragLocalXRef.current = rawDragX;
@@ -869,7 +878,7 @@ export function PresentationModeModal({
       const localDelta = mapDeltaForRotation(
         e.clientX - panStartPointRef.current.x,
         e.clientY - panStartPointRef.current.y,
-        isManuallyRotatedRef.current
+        isRotated90Ref.current
       );
 
       if (mouseModeRef.current === "pan") {
@@ -887,7 +896,7 @@ export function PresentationModeModal({
           dy: rawY,
           currentIndex: currentMediaIndexRef.current,
           totalItems,
-          maxBoundaryResistance: BOUNDARY_MAX_RESISTANCE_PX,
+          maxBoundaryResistance: PRESENTATION_BOUNDARY_MAX_RESISTANCE_PX,
           maxVerticalElastic: PRESENTATION_MAX_VERTICAL_ELASTIC_PX,
         });
         lastDragLocalXRef.current = rawX;
@@ -968,7 +977,7 @@ export function PresentationModeModal({
     const targetScale = 2;
     const rawOffsetX = e.clientX - (rect.left + rect.width / 2);
     const rawOffsetY = e.clientY - (rect.top + rect.height / 2);
-    const localPoint = mapPointForRotation(rawOffsetX, rawOffsetY, isManuallyRotatedRef.current);
+    const localPoint = mapPointForRotation(rawOffsetX, rawOffsetY, isRotated90Ref.current);
 
     const clamped = clampTranslation(
       -localPoint.x * (targetScale - 1),
@@ -980,36 +989,19 @@ export function PresentationModeModal({
     applyZoomTransformImmediate(targetScale, clamped.x, clamped.y, true);
   };
 
-  const toggleBrowserFullscreen = () => {
-    if (!document.fullscreenElement) {
-      document.documentElement
-        .requestFullscreen()
-        .then(() => setIsFullscreen(true))
-        .catch(() => {});
-    } else {
-      document
-        .exitFullscreen()
-        .then(() => setIsFullscreen(false))
-        .catch(() => {});
-    }
-  };
-
   const handleToggleManualRotation = () => {
     resetZoom(false);
     resetTrackAndGestures();
-    setIsManuallyRotated((prev) => {
-      const next = !prev;
-      isManuallyRotatedRef.current = next;
-      return next;
-    });
+    setIsMediaMenuOpen(false);
+    setOrientationPreference(isEffectiveLandscape ? "portrait" : "landscape");
   };
 
   if (!isOpen) return null;
 
   // Build windowed neighborhood [-1, 0, +1] so adjacent slides peek seamlessly without eager full-gallery decode
   const windowedOffsets = [-1, 0, 1];
-  const rotatedContainerStyle: React.CSSProperties | undefined =
-    isManuallyRotated && viewportSize.width > 0 && viewportSize.height > 0
+  const rotatedContainerStyle: React.CSSProperties =
+    isRotated90 && viewportSize.width > 0 && viewportSize.height > 0
       ? {
           top: "50%",
           left: "50%",
@@ -1041,130 +1033,166 @@ export function PresentationModeModal({
         isDarkTheme ? "bg-black text-white" : "bg-white text-slate-900"
       }`}
     >
-      {/* Clean Minimal Floating Header */}
+      {/* Minimal Compact Three-Section Toolbar */}
       <header
-        className={`relative z-20 shrink-0 px-3 sm:px-5 py-2 sm:py-3 flex items-center justify-between gap-2 transition-colors ${
-          isDarkTheme
-            ? "bg-gradient-to-b from-black/85 via-black/45 to-transparent"
-            : "bg-gradient-to-b from-white/95 via-white/75 to-transparent"
+        className={`relative z-30 shrink-0 grid grid-cols-[1fr_auto_1fr] items-center px-2 sm:px-4 py-1 ${
+          isDarkTheme ? "text-white" : "text-slate-900"
         }`}
       >
-        <div className="min-w-0 flex-1 pr-2">
-          <span
-            className={`text-[10px] sm:text-[11px] font-bold uppercase tracking-wider block ${
-              isDarkTheme ? "text-blue-400" : "text-blue-600"
-            }`}
-          >
-            {product.brand.name}
-          </span>
-          <span
-            className={`text-xs sm:text-sm font-semibold truncate block ${
-              isDarkTheme ? "text-white/95" : "text-slate-900"
-            }`}
-          >
-            {product.name}
-          </span>
-        </div>
-
-        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-          {isImageMedia && isZoomed && (
-            <button
-              type="button"
-              onClick={() => resetZoom(true)}
-              className={`flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold border transition cursor-pointer ${
-                isDarkTheme
-                  ? "bg-blue-500/20 hover:bg-blue-500/30 text-blue-300 border-blue-400/30"
-                  : "bg-blue-50 hover:bg-blue-100 text-blue-700 border-blue-200"
-              }`}
-              title="Reset image zoom to 1x"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              <span>Reset</span>
-            </button>
-          )}
-
-          {totalItems > 0 && (
-            <div
-              className={`px-2 sm:px-2.5 py-1 rounded-full text-[11px] font-mono font-medium border ${
-                isDarkTheme
-                  ? "bg-white/10 text-white/90 border-white/15"
-                  : "bg-slate-100/90 text-slate-700 border-slate-200/80"
-              }`}
-            >
-              {currentMediaIndex + 1} / {totalItems}
-            </div>
-          )}
-
-          {/* Manual 90-degree View Rotation Toggle */}
-          <button
-            type="button"
-            onClick={handleToggleManualRotation}
-            aria-pressed={isManuallyRotated}
-            aria-label="Rotate presentation view 90 degrees"
-            className={`p-1.5 sm:p-2 rounded-full transition cursor-pointer border ${
-              isManuallyRotated
-                ? isDarkTheme
-                  ? "bg-blue-500/25 text-blue-300 border-blue-400/50"
-                  : "bg-blue-50 text-blue-700 border-blue-300"
-                : isDarkTheme
-                ? "bg-white/10 hover:bg-white/20 text-white/80 hover:text-white border-white/15"
-                : "bg-slate-100/90 hover:bg-slate-200/90 text-slate-700 hover:text-slate-900 border-slate-200/80"
-            }`}
-            title={isManuallyRotated ? "Return to standard orientation" : "Rotate view 90°"}
-          >
-            <RotateCw className="w-4 h-4" />
-          </button>
-
-          {/* Theme Toggle */}
-          <button
-            type="button"
-            onClick={() => setIsDarkTheme((prev) => !prev)}
-            aria-label={isDarkTheme ? "Switch to White Background" : "Switch to Dark Background"}
-            className={`p-1.5 sm:p-2 rounded-full transition cursor-pointer border ${
-              isDarkTheme
-                ? "bg-white/10 hover:bg-white/20 text-white/80 hover:text-white border-white/15"
-                : "bg-slate-100/90 hover:bg-slate-200/90 text-slate-700 hover:text-slate-900 border-slate-200/80"
-            }`}
-            title={isDarkTheme ? "Switch to White Background" : "Switch to Dark Background"}
-          >
-            {isDarkTheme ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-          </button>
-
-          {/* Browser Fullscreen Toggle */}
-          <button
-            type="button"
-            onClick={toggleBrowserFullscreen}
-            aria-label={isFullscreen ? "Exit Fullscreen" : "Enter Fullscreen"}
-            className={`p-1.5 sm:p-2 rounded-full transition hidden sm:flex items-center justify-center cursor-pointer border ${
-              isDarkTheme
-                ? "bg-white/10 hover:bg-white/20 text-white/80 hover:text-white border-white/15"
-                : "bg-slate-100/90 hover:bg-slate-200/90 text-slate-700 hover:text-slate-900 border-slate-200/80"
-            }`}
-            title={isFullscreen ? "Exit Fullscreen" : "Enter Fullscreen"}
-          >
-            {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
-          </button>
-
-          {/* Exit Presentation */}
+        {/* Left: Exit */}
+        <div className="justify-self-start flex items-center">
           <button
             type="button"
             onClick={handleExit}
             aria-label="Exit Presentation"
-            className={`flex items-center gap-1 px-2.5 sm:px-3 py-1.5 rounded-full text-xs font-semibold transition cursor-pointer border ${
-              isDarkTheme
-                ? "bg-white/20 hover:bg-white/30 text-white border-white/20"
-                : "bg-slate-900 hover:bg-slate-800 text-white border-slate-900"
-            }`}
             title="Exit Presentation"
+            className={`min-w-[44px] min-h-[44px] px-2 inline-flex items-center gap-1.5 rounded-lg text-sm font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+              isDarkTheme
+                ? "text-white/90 hover:text-white hover:bg-white/10 active:bg-white/15"
+                : "text-slate-700 hover:text-slate-950 hover:bg-slate-900/5 active:bg-slate-900/10"
+            }`}
           >
-            <X className="w-4 h-4" />
+            <X className="w-5 h-5 stroke-[1.75] shrink-0" />
             <span>Exit</span>
+          </button>
+        </div>
+
+        {/* Center: Viewport-centered media counter & lightweight on-demand selector */}
+        <div className="justify-self-center relative flex items-center justify-center">
+          {totalItems > 1 && (
+            <>
+              <button
+                type="button"
+                onClick={() => setIsMediaMenuOpen((prev) => !prev)}
+                aria-expanded={isMediaMenuOpen}
+                aria-haspopup="menu"
+                aria-label={`Media ${currentMediaIndex + 1} of ${totalItems}. Open media selector`}
+                title="Jump to image or video"
+                className={`min-w-[44px] min-h-[44px] px-2.5 flex items-center justify-center rounded-lg text-xs sm:text-sm font-medium tabular-nums transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+                  isDarkTheme
+                    ? "text-white/75 hover:text-white hover:bg-white/10 active:bg-white/15"
+                    : "text-slate-600 hover:text-slate-900 hover:bg-slate-900/5 active:bg-slate-900/10"
+                }`}
+              >
+                {currentMediaIndex + 1} / {totalItems}
+              </button>
+
+              {isMediaMenuOpen && (
+                <>
+                  <div
+                    className="fixed inset-0 z-20"
+                    onClick={() => setIsMediaMenuOpen(false)}
+                    aria-hidden="true"
+                  />
+                  <div
+                    role="menu"
+                    aria-label="Select media item"
+                    className={`absolute top-full left-1/2 -translate-x-1/2 mt-1 z-30 min-w-[168px] max-h-[55vh] overflow-y-auto rounded-xl border py-1 ${
+                      isDarkTheme
+                        ? "bg-neutral-950 border-white/15 text-white"
+                        : "bg-white border-slate-200 text-slate-900"
+                    }`}
+                  >
+                    {mediaItems.map((item, idx) => {
+                      const active = idx === currentMediaIndex;
+                      const videoOrdinal =
+                        item.type === "video"
+                          ? mediaItems.slice(0, idx + 1).filter((m) => m.type === "video").length
+                          : 0;
+                      const label =
+                        item.type === "video"
+                          ? item.title || `Video ${videoOrdinal}`
+                          : `Image ${idx + 1}`;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            navigateToIndex(idx);
+                            setIsMediaMenuOpen(false);
+                          }}
+                          className={`w-full min-h-[40px] px-3 py-1.5 flex items-center justify-between gap-2 text-left text-xs transition-colors cursor-pointer ${
+                            active
+                              ? isDarkTheme
+                                ? "bg-white/15 text-white font-semibold"
+                                : "bg-slate-100 text-slate-950 font-semibold"
+                              : isDarkTheme
+                              ? "text-white/80 hover:bg-white/10"
+                              : "text-slate-700 hover:bg-slate-50"
+                          }`}
+                        >
+                          <span className="truncate">{label}</span>
+                          {item.type === "video" && (
+                            <Play className="w-3.5 h-3.5 shrink-0 opacity-75" />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+            </>
+          )}
+        </div>
+
+        {/* Right: Device Rotation & Light/Dark Theme */}
+        <div className="justify-self-end flex items-center gap-0.5 sm:gap-1">
+          <button
+            type="button"
+            onClick={handleToggleManualRotation}
+            aria-pressed={orientationPreference !== "auto"}
+            aria-label={
+              isEffectiveLandscape
+                ? "Switch presentation view to portrait"
+                : "Switch presentation view to landscape"
+            }
+            title={
+              isEffectiveLandscape
+                ? "Switch presentation view to portrait"
+                : "Rotate presentation view to landscape"
+            }
+            className={`min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+              orientationPreference !== "auto"
+                ? isDarkTheme
+                  ? "text-blue-400 hover:bg-white/10 active:bg-white/15"
+                  : "text-blue-600 hover:bg-slate-900/5 active:bg-slate-900/10"
+                : isDarkTheme
+                ? "text-white/85 hover:text-white hover:bg-white/10 active:bg-white/15"
+                : "text-slate-700 hover:text-slate-950 hover:bg-slate-900/5 active:bg-slate-900/10"
+            }`}
+          >
+            <RotateCwSquare className="w-5 h-5 stroke-[1.75]" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setIsDarkTheme((prev) => !prev)}
+            aria-label={isDarkTheme ? "Switch to White Background" : "Switch to Dark Background"}
+            title={isDarkTheme ? "Switch to White Background" : "Switch to Dark Background"}
+            className={`min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+              isDarkTheme
+                ? "text-white/85 hover:text-white hover:bg-white/10 active:bg-white/15"
+                : "text-slate-700 hover:text-slate-950 hover:bg-slate-900/5 active:bg-slate-900/10"
+            }`}
+          >
+            {isDarkTheme ? (
+              <Sun className="w-5 h-5 stroke-[1.75]" />
+            ) : (
+              <Moon className="w-5 h-5 stroke-[1.75]" />
+            )}
           </button>
         </div>
       </header>
 
       {/* Main Full-Bleed Viewing Area */}
-      <main className="relative flex-1 min-h-0 w-full flex items-center justify-center overflow-hidden px-2 sm:px-6">
+      <main
+        aria-roledescription="carousel"
+        aria-label={`${product.name} media viewer`}
+        className={`relative flex-1 min-h-0 w-full flex items-center justify-center overflow-hidden ${
+          isEffectiveLandscape ? "px-2 py-1 sm:px-4" : "px-2 sm:px-6"
+        }`}
+      >
         {totalItems === 0 ? (
           <div className={`text-center space-y-2 ${isDarkTheme ? "text-slate-500" : "text-slate-400"}`}>
             <Package className="w-16 h-16 mx-auto stroke-[1.2]" />
@@ -1256,7 +1284,11 @@ export function PresentationModeModal({
           </div>
         ) : (
           /* Active Video Slide: No swipe/zoom wrappers to preserve playback controls completely */
-          <div className="w-full h-full max-w-5xl flex items-center justify-center py-2">
+          <div
+            className={`w-full h-full max-w-5xl flex items-center justify-center ${
+              isEffectiveLandscape ? "py-0.5" : "py-2"
+            }`}
+          >
             {currentMedia.youtubeVideoId ? (
               <iframe
                 key={currentMedia.id}
@@ -1279,10 +1311,28 @@ export function PresentationModeModal({
             )}
           </div>
         )}
+
+        {/* Conditional Reset Zoom control (keeps top toolbar strictly minimal) */}
+        {isImageMedia && isZoomed && (
+          <button
+            type="button"
+            onClick={() => resetZoom(true)}
+            aria-label="Reset image zoom to 1x"
+            title="Reset image zoom to 1x"
+            className={`absolute bottom-3 left-1/2 -translate-x-1/2 z-20 min-h-[44px] px-3.5 inline-flex items-center gap-1.5 rounded-full text-xs font-semibold border transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+              isDarkTheme
+                ? "bg-neutral-900 text-white border-white/25 hover:bg-neutral-800"
+                : "bg-white text-slate-900 border-slate-300 hover:bg-slate-50"
+            }`}
+          >
+            <RotateCcw className="w-4 h-4 stroke-[1.75]" />
+            <span>Reset</span>
+          </button>
+        )}
       </main>
 
-      {/* Bottom Horizontally Scrollable Amazon-Inspired Thumbnail Strip */}
-      {hasMultiple && (
+      {/* Bottom Horizontally Scrollable Amazon-Inspired Thumbnail Strip (Portrait only; unmounted in Landscape) */}
+      {hasMultiple && !isEffectiveLandscape && (
         <footer
           onTouchStart={(e) => e.stopPropagation()}
           onTouchMove={(e) => e.stopPropagation()}

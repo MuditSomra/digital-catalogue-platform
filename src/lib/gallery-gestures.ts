@@ -19,8 +19,37 @@ export const AXIS_LOCK_THRESHOLD_PX = 8;
 export const SWIPE_MIN_DISTANCE_RATIO = 0.28;
 export const SWIPE_MIN_VELOCITY_PX_MS = 0.35;
 export const SWIPE_FLICK_MIN_DISTANCE_PX = 14;
-export const PRESENTATION_MAX_VERTICAL_ELASTIC_PX = 84;
+export const PRESENTATION_MAX_VERTICAL_ELASTIC_PX = 32;
+export const PRESENTATION_BOUNDARY_MAX_RESISTANCE_PX = 36;
 export const BOUNDARY_MAX_RESISTANCE_PX = 76;
+
+export type PresentationOrientationPreference = "auto" | "portrait" | "landscape";
+
+/**
+ * Resolves physical vs requested presentation orientation cleanly without
+ * discarding user preference on minor resizes or device rotation.
+ */
+export function resolvePresentationOrientation(params: {
+  viewportWidth: number;
+  viewportHeight: number;
+  preference: PresentationOrientationPreference;
+}): {
+  isPhysicalLandscape: boolean;
+  isEffectiveLandscape: boolean;
+  isRotated90: boolean;
+} {
+  const isPhysicalLandscape = params.viewportWidth > params.viewportHeight;
+  const isEffectiveLandscape =
+    params.preference === "auto"
+      ? isPhysicalLandscape
+      : params.preference === "landscape";
+  const isRotated90 = isEffectiveLandscape !== isPhysicalLandscape;
+  return {
+    isPhysicalLandscape,
+    isEffectiveLandscape,
+    isRotated90,
+  };
+}
 
 /**
  * Checks whether the user prefers reduced motion. Safe to call in SSR.

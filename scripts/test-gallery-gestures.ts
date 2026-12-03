@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {
   BOUNDARY_MAX_RESISTANCE_PX,
+  PRESENTATION_BOUNDARY_MAX_RESISTANCE_PX,
   PRESENTATION_MAX_VERTICAL_ELASTIC_PX,
   applyRubberBand,
   canCarouselSwipe,
@@ -11,6 +12,7 @@ import {
   isTapMovement,
   mapDeltaForRotation,
   mapPointForRotation,
+  resolvePresentationOrientation,
 } from "../src/lib/gallery-gestures";
 
 function runTest(name: string, fn: () => void) {
@@ -120,18 +122,33 @@ runTest("Rubber-band boundary resistance is monotonic and bounded", () => {
   assert.ok(r3 > r2 && r3 < BOUNDARY_MAX_RESISTANCE_PX);
 });
 
-runTest("Elastic offset tracks 1:1 internally, resists edges, and damps Y smoothly", () => {
-  // Middle slide: 1:1 X, damped Y
+runTest("Presentation elasticity targets (32px vertical, 36px boundary) keep normal gallery resistance intact", () => {
+  assert.equal(PRESENTATION_MAX_VERTICAL_ELASTIC_PX, 32);
+  assert.equal(PRESENTATION_BOUNDARY_MAX_RESISTANCE_PX, 36);
+  assert.equal(BOUNDARY_MAX_RESISTANCE_PX, 76);
+
+  const extremePresentation = computeElasticOffsets({
+    dx: 400,
+    dy: 400,
+    currentIndex: 0,
+    totalItems: 4,
+    maxBoundaryResistance: PRESENTATION_BOUNDARY_MAX_RESISTANCE_PX,
+    maxVerticalElastic: PRESENTATION_MAX_VERTICAL_ELASTIC_PX,
+  });
+  assert.ok(extremePresentation.x > 0 && extremePresentation.x < 36);
+  assert.ok(extremePresentation.y > 0 && extremePresentation.y < 32);
+
+  // Middle slide still preserves 1:1 horizontal tracking with reduced vertical elasticity
   const mid = computeElasticOffsets({
     dx: -100,
     dy: 80,
     currentIndex: 1,
     totalItems: 4,
+    maxBoundaryResistance: PRESENTATION_BOUNDARY_MAX_RESISTANCE_PX,
     maxVerticalElastic: PRESENTATION_MAX_VERTICAL_ELASTIC_PX,
   });
   assert.equal(mid.x, -100);
-  assert.ok(mid.y > 0 && mid.y < 80);
-  assert.ok(mid.y < PRESENTATION_MAX_VERTICAL_ELASTIC_PX);
+  assert.ok(mid.y > 0 && mid.y < 32);
 
   // First slide dragged right: rubber-banded
   const startEdge = computeElasticOffsets({
@@ -139,8 +156,9 @@ runTest("Elastic offset tracks 1:1 internally, resists edges, and damps Y smooth
     dy: 0,
     currentIndex: 0,
     totalItems: 4,
+    maxBoundaryResistance: PRESENTATION_BOUNDARY_MAX_RESISTANCE_PX,
   });
-  assert.ok(startEdge.x > 0 && startEdge.x < 100);
+  assert.ok(startEdge.x > 0 && startEdge.x < 36);
 
   // Last slide dragged left: rubber-banded
   const endEdge = computeElasticOffsets({
@@ -148,8 +166,61 @@ runTest("Elastic offset tracks 1:1 internally, resists edges, and damps Y smooth
     dy: 0,
     currentIndex: 3,
     totalItems: 4,
+    maxBoundaryResistance: PRESENTATION_BOUNDARY_MAX_RESISTANCE_PX,
   });
-  assert.ok(endEdge.x < 0 && endEdge.x > -100);
+  assert.ok(endEdge.x < 0 && endEdge.x > -36);
+});
+
+runTest("Presentation orientation preference remains stable across resizes and avoids double rotation", () => {
+  // Portrait physical + auto preference
+  assert.deepEqual(
+    resolvePresentationOrientation({
+      viewportWidth: 390,
+      viewportHeight: 844,
+      preference: "auto",
+    }),
+    { isPhysicalLandscape: false, isEffectiveLandscape: false, isRotated90: false }
+  );
+
+  // Portrait physical + manual landscape preference => rotated 90deg + effective landscape
+  assert.deepEqual(
+    resolvePresentationOrientation({
+      viewportWidth: 390,
+      viewportHeight: 844,
+      preference: "landscape",
+    }),
+    { isPhysicalLandscape: false, isEffectiveLandscape: true, isRotated90: true }
+  );
+
+  // Address bar resize in portrait keeps manual landscape intact
+  assert.deepEqual(
+    resolvePresentationOrientation({
+      viewportWidth: 390,
+      viewportHeight: 740,
+      preference: "landscape",
+    }),
+    { isPhysicalLandscape: false, isEffectiveLandscape: true, isRotated90: true }
+  );
+
+  // Physical rotation into landscape while landscape preference is active drops CSS rotation without double-rotating
+  assert.deepEqual(
+    resolvePresentationOrientation({
+      viewportWidth: 844,
+      viewportHeight: 390,
+      preference: "landscape",
+    }),
+    { isPhysicalLandscape: true, isEffectiveLandscape: true, isRotated90: false }
+  );
+
+  // Physical landscape + manual portrait toggle rotates into portrait cleanly
+  assert.deepEqual(
+    resolvePresentationOrientation({
+      viewportWidth: 844,
+      viewportHeight: 390,
+      preference: "portrait",
+    }),
+    { isPhysicalLandscape: true, isEffectiveLandscape: false, isRotated90: true }
+  );
 });
 
 runTest("90-degree clockwise rotation maps physical pointer deltas and center offsets accurately", () => {
