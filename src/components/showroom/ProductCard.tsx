@@ -15,6 +15,7 @@ import {
   Copy,
 } from "lucide-react";
 import { getOptimizedImageUrl } from "@/lib/cloudinary-url";
+import { saveCurrentCatalogueScrollIfOnHome } from "@/lib/showroom-scroll";
 
 import type { CatalogueProductItem } from "@/types";
 
@@ -136,6 +137,11 @@ export function ProductCard({
     }
   };
 
+  const navigateToProduct = () => {
+    saveCurrentCatalogueScrollIfOnHome();
+    router.push(`/products/${product.id}`);
+  };
+
   const handleCardClick = (e: React.MouseEvent) => {
     const target = e.target as HTMLElement;
     if (
@@ -145,7 +151,7 @@ export function ProductCard({
     ) {
       return;
     }
-    router.push(`/products/${product.id}`);
+    navigateToProduct();
   };
 
   return (
@@ -336,7 +342,7 @@ export function ProductCard({
         <div className="mt-auto pt-3">
           <button
             type="button"
-            onClick={() => router.push(`/products/${product.id}`)}
+            onClick={navigateToProduct}
             className="w-full py-3 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-sm flex items-center justify-center gap-2 transition shadow-xs cursor-pointer"
           >
             <span>View Details</span>
@@ -522,7 +528,7 @@ export function ProductCard({
         <div className="mt-auto pt-3">
           <button
             type="button"
-            onClick={() => router.push(`/products/${product.id}`)}
+            onClick={navigateToProduct}
             className="w-full py-3 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-sm flex items-center justify-center gap-2 transition shadow-xs cursor-pointer"
           >
             <span>View Details</span>
@@ -631,6 +637,7 @@ export function ProductCard({
             <div className="h-11 sm:h-12 flex items-start mb-1.5">
               <Link
                 href={`/products/${product.id}`}
+                onClick={saveCurrentCatalogueScrollIfOnHome}
                 className="block group/link w-full"
               >
                 <h3 className="text-sm sm:text-base font-bold text-slate-900 line-clamp-2 leading-snug group-hover/link:text-blue-600 transition">
@@ -702,6 +709,7 @@ export function ProductCard({
             {/* View Details CTA */}
             <Link
               href={`/products/${product.id}`}
+              onClick={saveCurrentCatalogueScrollIfOnHome}
               className="px-3.5 py-2 rounded-xl text-xs font-semibold bg-slate-900 hover:bg-blue-600 text-white transition shadow-2xs flex items-center gap-1.5 shrink-0 ml-1"
             >
               <span>View</span>

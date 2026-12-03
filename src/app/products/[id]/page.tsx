@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useCallback, use, useRef } from "react";
+import React, { useState, useEffect, useLayoutEffect, useCallback, use, useRef } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -41,6 +41,7 @@ import { ProductOverview } from "@/components/showroom/ProductOverview";
 import { PinModal } from "@/components/ui/PinModal";
 import { StockOperationModal } from "@/components/admin/inventory/StockOperationModal";
 import { getOptimizedImageUrl, IMAGE_PROFILES } from "@/lib/cloudinary-url";
+import { ensureShowroomPopstateListener, resetWindowScrollTop } from "@/lib/showroom-scroll";
 import { InventoryMovementType, type CatalogueProductItem } from "@/types";
 
 export default function ProductDetailPage({
@@ -82,6 +83,27 @@ export default function ProductDetailPage({
 
   const staticActionsRef = useRef<HTMLDivElement>(null);
   const overviewRef = useRef<HTMLDivElement>(null);
+  const shouldResetScrollRef = useRef(true);
+
+  useEffect(() => {
+    ensureShowroomPopstateListener();
+  }, []);
+
+  // Ensure product detail views always start at scroll position 0 on entry or product switch
+  useLayoutEffect(() => {
+    shouldResetScrollRef.current = true;
+    resetWindowScrollTop();
+  }, [productId]);
+
+  // Confirm scroll remains at 0 once initial product payload renders (without touching reloads/modals)
+  useLayoutEffect(() => {
+    if (!loading && shouldResetScrollRef.current) {
+      shouldResetScrollRef.current = false;
+      if (window.scrollY > 0 || document.documentElement.scrollTop > 0) {
+        resetWindowScrollTop();
+      }
+    }
+  }, [loading, productId]);
 
   const loadProduct = useCallback(async () => {
     try {

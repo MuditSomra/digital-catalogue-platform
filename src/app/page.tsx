@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useCallback, Suspense } from "react";
+import React, { useState, useEffect, useLayoutEffect, useCallback, useRef, Suspense } from "react";
 import { useSearchParams, useRouter } from "next/navigation";
 import Link from "next/link";
 import {
@@ -31,6 +31,12 @@ import type {
   PaginationInfo,
 } from "@/types";
 import type { AttributeFilterParam } from "@/lib/catalogue-service";
+import {
+  ensureShowroomPopstateListener,
+  readPendingCatalogueRestore,
+  clearCataloguePopRestore,
+  saveCatalogueScrollSnapshot,
+} from "@/lib/showroom-scroll";
 
 function CustomerCatalogueContent() {
   const searchParams = useSearchParams();
@@ -49,12 +55,15 @@ function CustomerCatalogueContent() {
   const [loading, setLoading] = useState(true);
   const [mobileFilterOpen, setMobileFilterOpen] = useState(false);
 
-  // Filter States
-  const [search, setSearch] = useState("");
-  const [debouncedSearch, setDebouncedSearch] = useState("");
+  // Filter States (initialized from URL searchParams so back-navigation preserves active filters)
+  const [search, setSearch] = useState(() => searchParams.get("search") || "");
+  const [debouncedSearch, setDebouncedSearch] = useState(() => searchParams.get("search") || "");
   const [selectedCategoryId, setSelectedCategoryId] = useState(searchParams.get("category") || "");
   const [hasUserClearedCategory, setHasUserClearedCategory] = useState(false);
-  const [selectedBrandIds, setSelectedBrandIds] = useState<string[]>([]);
+  const [selectedBrandIds, setSelectedBrandIds] = useState<string[]>(() => {
+    const brandsParam = searchParams.get("brandIds");
+    return brandsParam ? brandsParam.split(",").filter(Boolean) : [];
+  });
 
   const initialHasPriceCode = Boolean(searchParams.get("minPriceCode") || searchParams.get("maxPriceCode"));
   const [minSellingPrice, setMinSellingPrice] = useState<number | undefined>(() => {
@@ -82,9 +91,35 @@ function CustomerCatalogueContent() {
     if (param === "true") return true;
     return true; // Default: checked / in-stock only for showroom visitors
   });
-  const [attributeFilters, setAttributeFilters] = useState<AttributeFilterParam[]>([]);
-  const [sortBy, setSortBy] = useState<string>("featured");
-  const [currentPage, setCurrentPage] = useState(1);
+  const [attributeFilters, setAttributeFilters] = useState<AttributeFilterParam[]>(() => {
+    const attrParam = searchParams.get("attributeFilters");
+    if (!attrParam) return [];
+    try {
+      const parsed = JSON.parse(attrParam);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
+  const [sortBy, setSortBy] = useState<string>(() => searchParams.get("sortBy") || "featured");
+  const [currentPage, setCurrentPage] = useState(() => {
+    const pg = parseInt(searchParams.get("page") || "1", 10);
+    return !isNaN(pg) && pg >= 1 ? pg : 1;
+  });
+
+  // Scroll restoration & tracking refs
+  const pendingScrollYRef = useRef<number | null>(null);
+  const scrollSnapshotRef = useRef<{
+    url: string;
+    scrollY: number;
+    hasUserClearedCategory: boolean;
+    dirty: boolean;
+  }>({
+    url: "/",
+    scrollY: 0,
+    hasUserClearedCategory: false,
+    dirty: false,
+  });
 
   // Active request tracking to cancel/ignore stale search responses
   const activeRequestRef = React.useRef<number>(0);
@@ -101,14 +136,73 @@ function CustomerCatalogueContent() {
     return () => clearTimeout(timer);
   }, [search]);
 
-  // Clean up in-flight requests on unmount
+  // Clean up in-flight requests on unmount & install popstate/scroll tracking
   useEffect(() => {
+    ensureShowroomPopstateListener();
+
+    const currentUrl = window.location.pathname + window.location.search;
+    const pendingRestore = readPendingCatalogueRestore(currentUrl);
+    if (pendingRestore) {
+      pendingScrollYRef.current = pendingRestore.scrollY;
+      if (pendingRestore.hasUserClearedCategory) {
+        setHasUserClearedCategory(true);
+      }
+    }
+
+    const handleScrollTrack = () => {
+      if (window.location.pathname !== "/") return;
+      scrollSnapshotRef.current = {
+        url: window.location.pathname + window.location.search,
+        scrollY: window.scrollY || window.pageYOffset || document.documentElement.scrollTop || 0,
+        hasUserClearedCategory: scrollSnapshotRef.current.hasUserClearedCategory,
+        dirty: true,
+      };
+    };
+
+    const handlePageHide = () => {
+      if (scrollSnapshotRef.current.dirty) {
+        saveCatalogueScrollSnapshot({
+          url: scrollSnapshotRef.current.url,
+          scrollY: scrollSnapshotRef.current.scrollY,
+          hasUserClearedCategory: scrollSnapshotRef.current.hasUserClearedCategory,
+        });
+      }
+    };
+
+    window.addEventListener("scroll", handleScrollTrack, { passive: true });
+    window.addEventListener("pagehide", handlePageHide);
+
     return () => {
+      window.removeEventListener("scroll", handleScrollTrack);
+      window.removeEventListener("pagehide", handlePageHide);
+      if (scrollSnapshotRef.current.dirty) {
+        saveCatalogueScrollSnapshot({
+          url: scrollSnapshotRef.current.url,
+          scrollY: scrollSnapshotRef.current.scrollY,
+          hasUserClearedCategory: scrollSnapshotRef.current.hasUserClearedCategory,
+        });
+      }
       if (abortControllerRef.current) {
         abortControllerRef.current.abort();
       }
     };
   }, []);
+
+  // Restore saved catalogue scroll position synchronously before paint once products finish loading
+  useLayoutEffect(() => {
+    if (!loading && pendingScrollYRef.current !== null) {
+      const targetY = pendingScrollYRef.current;
+      pendingScrollYRef.current = null;
+      clearCataloguePopRestore();
+      window.scrollTo(0, targetY);
+      scrollSnapshotRef.current = {
+        url: window.location.pathname + window.location.search,
+        scrollY: targetY,
+        hasUserClearedCategory,
+        dirty: true,
+      };
+    }
+  }, [loading, hasUserClearedCategory]);
 
   // 2. Fetch Lightweight Catalogue Categories & Brands on mount
   useEffect(() => {
@@ -125,7 +219,9 @@ function CustomerCatalogueContent() {
 
           // If no category was explicitly in searchParams, automatically select the first available main category
           const initialCategoryParam = searchParams.get("category");
-          if (!initialCategoryParam && !selectedCategoryId && !hasUserClearedCategory && loadedCategories.length > 0) {
+          const currentUrl = window.location.pathname + window.location.search;
+          const pendingCleared = Boolean(readPendingCatalogueRestore(currentUrl)?.hasUserClearedCategory);
+          if (!initialCategoryParam && !selectedCategoryId && !hasUserClearedCategory && !pendingCleared && loadedCategories.length > 0) {
             const firstMain = loadedCategories.find((c) => !c.parentId && c.isActive !== false) || loadedCategories[0];
             if (firstMain) {
               setSelectedCategoryId(firstMain.id);
@@ -264,6 +360,17 @@ function CustomerCatalogueContent() {
       const maxS = !hasCode && maxSParam && !isNaN(Number(maxSParam)) ? Number(maxSParam) : undefined;
 
       const pg = params.get("page") ? parseInt(params.get("page")!, 10) : 1;
+      const sortParam = params.get("sortBy") || "featured";
+      let attrs: AttributeFilterParam[] = [];
+      const attrParam = params.get("attributeFilters");
+      if (attrParam) {
+        try {
+          const parsed = JSON.parse(attrParam);
+          if (Array.isArray(parsed)) attrs = parsed;
+        } catch {
+          attrs = [];
+        }
+      }
 
       setSelectedCategoryId(cat);
       setSelectedBrandIds(bIds);
@@ -274,7 +381,9 @@ function CustomerCatalogueContent() {
       setMaxSellingPrice(maxS);
       setMinPriceCode(minC);
       setMaxPriceCode(maxC);
-      setCurrentPage(pg);
+      setAttributeFilters(attrs);
+      setSortBy(sortParam);
+      setCurrentPage(!isNaN(pg) && pg >= 1 ? pg : 1);
     };
 
     window.addEventListener("popstate", handlePopState);
@@ -336,6 +445,18 @@ function CustomerCatalogueContent() {
       url.searchParams.delete("maxPriceCode");
     }
 
+    if (attributeFilters.length > 0) {
+      url.searchParams.set("attributeFilters", JSON.stringify(attributeFilters));
+    } else {
+      url.searchParams.delete("attributeFilters");
+    }
+
+    if (sortBy && sortBy !== "featured") {
+      url.searchParams.set("sortBy", sortBy);
+    } else {
+      url.searchParams.delete("sortBy");
+    }
+
     if (currentPage > 1) {
       url.searchParams.set("page", String(currentPage));
     } else {
@@ -347,6 +468,9 @@ function CustomerCatalogueContent() {
     if (window.location.pathname + window.location.search !== newUrl) {
       window.history.replaceState(null, "", newUrl);
     }
+
+    scrollSnapshotRef.current.url = newUrl;
+    scrollSnapshotRef.current.hasUserClearedCategory = hasUserClearedCategory;
   }, [
     selectedCategoryId,
     selectedBrandIds,
@@ -356,7 +480,10 @@ function CustomerCatalogueContent() {
     maxSellingPrice,
     minPriceCode,
     maxPriceCode,
+    attributeFilters,
+    sortBy,
     currentPage,
+    hasUserClearedCategory,
   ]);
 
   // Handle Category Change (resets dynamic attribute filters)
