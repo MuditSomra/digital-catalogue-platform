@@ -18,10 +18,8 @@ import {
   Package,
   Layers,
   ChevronRight,
-  ChevronLeft,
   ChevronDown,
   ChevronUp,
-  Maximize2,
   Copy,
   Check,
   Box,
@@ -41,6 +39,15 @@ import { ProductOverview } from "@/components/showroom/ProductOverview";
 import { PinModal } from "@/components/ui/PinModal";
 import { StockOperationModal } from "@/components/admin/inventory/StockOperationModal";
 import { getOptimizedImageUrl, IMAGE_PROFILES } from "@/lib/cloudinary-url";
+import {
+  BOUNDARY_MAX_RESISTANCE_PX,
+  TAP_MAX_MOVEMENT_PX,
+  computeElasticOffsets,
+  decideSwipeTargetIndex,
+  detectAxisIntent,
+  prefersReducedMotion,
+  type AxisIntent,
+} from "@/lib/gallery-gestures";
 import { ensureShowroomPopstateListener, resetWindowScrollTop } from "@/lib/showroom-scroll";
 import { InventoryMovementType, type CatalogueProductItem } from "@/types";
 
@@ -61,7 +68,17 @@ export default function ProductDetailPage({
   const [selectedImageIndex, setSelectedImageIndex] = useState(0);
   const [activeMediaTab, setActiveMediaTab] = useState<"image" | "video">("image");
   const [selectedVideoIndex, setSelectedVideoIndex] = useState(0);
-  const touchStartXRef = useRef<number | null>(null);
+  const galleryStageRef = useRef<HTMLDivElement | null>(null);
+  const galleryTrackRef = useRef<HTMLDivElement | null>(null);
+  const galleryThumbStripRef = useRef<HTMLDivElement | null>(null);
+  const galleryThumbRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const selectedImageIndexRef = useRef(0);
+  const galleryOffsetXRef = useRef(0);
+  const galleryRafRef = useRef<number | null>(null);
+  const gallerySpringRafRef = useRef<number | null>(null);
+  const galleryPendingTargetRef = useRef<number | null>(null);
+  const suppressGalleryClickRef = useRef(false);
+  const isGalleryMouseDraggingRef = useRef(false);
 
   // Accordion Sections State (Product Specifications EXPANDED by default, remaining COLLAPSED)
   const [openSections, setOpenSections] = useState<Record<string, boolean>>({
@@ -180,40 +197,357 @@ export default function ProductDetailPage({
     }
   };
 
-  // Image Navigation & Swipe Handlers
+  // Image Navigation & Continuous Touch/Mouse Carousel Engine
   const images = product?.images || [];
   const videos = product?.videos || [];
   const totalImages = images.length;
+  const GALLERY_SLIDE_GAP_PX = 16;
 
-  const handlePrevImage = () => {
-    if (totalImages <= 1) return;
-    setSelectedImageIndex((prev) => (prev > 0 ? prev - 1 : totalImages - 1));
-    setActiveMediaTab("image");
-  };
-
-  const handleNextImage = () => {
-    if (totalImages <= 1) return;
-    setSelectedImageIndex((prev) => (prev < totalImages - 1 ? prev + 1 : 0));
-    setActiveMediaTab("image");
-  };
-
-  const handleTouchStart = (e: React.TouchEvent) => {
-    if (activeMediaTab !== "image" || totalImages <= 1) return;
-    touchStartXRef.current = e.touches[0].clientX;
-  };
-
-  const handleTouchEnd = (e: React.TouchEvent) => {
-    if (touchStartXRef.current === null || activeMediaTab !== "image" || totalImages <= 1) return;
-    const touchEndX = e.changedTouches[0].clientX;
-    const diffX = touchStartXRef.current - touchEndX;
-
-    // Minimum swipe threshold 40px
-    if (diffX > 40) {
-      handleNextImage();
-    } else if (diffX < -40) {
-      handlePrevImage();
+  useEffect(() => {
+    selectedImageIndexRef.current = selectedImageIndex;
+    galleryOffsetXRef.current = 0;
+    galleryPendingTargetRef.current = null;
+    if (galleryTrackRef.current) {
+      galleryTrackRef.current.style.transform = "translate3d(0px, 0px, 0px)";
     }
-    touchStartXRef.current = null;
+    // Keep horizontal thumbnail strip synced without scrolling window vertically
+    const strip = galleryThumbStripRef.current;
+    const btn = galleryThumbRefs.current[selectedImageIndex];
+    if (strip && btn && activeMediaTab === "image") {
+      const targetLeft = btn.offsetLeft - strip.clientWidth / 2 + btn.offsetWidth / 2;
+      strip.scrollTo({
+        left: Math.max(0, targetLeft),
+        behavior: prefersReducedMotion() ? "auto" : "smooth",
+      });
+    }
+  }, [selectedImageIndex, activeMediaTab]);
+
+  const applyGalleryTrackX = useCallback((x: number) => {
+    galleryOffsetXRef.current = x;
+    if (galleryTrackRef.current) {
+      galleryTrackRef.current.style.transform = `translate3d(${x}px, 0px, 0px)`;
+    }
+  }, []);
+
+  const cancelGalleryAnimations = useCallback(() => {
+    if (gallerySpringRafRef.current !== null) {
+      cancelAnimationFrame(gallerySpringRafRef.current);
+      gallerySpringRafRef.current = null;
+    }
+    if (galleryRafRef.current !== null) {
+      cancelAnimationFrame(galleryRafRef.current);
+      galleryRafRef.current = null;
+    }
+  }, []);
+
+  const scheduleGalleryTrackX = useCallback((x: number) => {
+    galleryOffsetXRef.current = x;
+    if (galleryRafRef.current !== null) {
+      cancelAnimationFrame(galleryRafRef.current);
+    }
+    galleryRafRef.current = requestAnimationFrame(() => {
+      galleryRafRef.current = null;
+      if (galleryTrackRef.current) {
+        galleryTrackRef.current.style.transform = `translate3d(${galleryOffsetXRef.current}px, 0px, 0px)`;
+      }
+    });
+  }, []);
+
+  const animateGalleryTrackTo = useCallback(
+    (targetX: number, onComplete?: () => void, pendingIdx: number | null = null) => {
+      cancelGalleryAnimations();
+      galleryPendingTargetRef.current = pendingIdx;
+
+      if (prefersReducedMotion()) {
+        applyGalleryTrackX(targetX);
+        galleryPendingTargetRef.current = null;
+        onComplete?.();
+        return;
+      }
+
+      const startX = galleryOffsetXRef.current;
+      const dx = targetX - startX;
+      if (Math.abs(dx) < 0.5) {
+        applyGalleryTrackX(targetX);
+        galleryPendingTargetRef.current = null;
+        onComplete?.();
+        return;
+      }
+
+      const startTime = performance.now();
+      const duration = 220;
+      const tick = (now: number) => {
+        const t = Math.min(1, (now - startTime) / duration);
+        const eased = 1 - Math.pow(1 - t, 4);
+        applyGalleryTrackX(startX + dx * eased);
+        if (t < 1) {
+          gallerySpringRafRef.current = requestAnimationFrame(tick);
+        } else {
+          gallerySpringRafRef.current = null;
+          galleryPendingTargetRef.current = null;
+          onComplete?.();
+        }
+      };
+      gallerySpringRafRef.current = requestAnimationFrame(tick);
+    },
+    [applyGalleryTrackX, cancelGalleryAnimations]
+  );
+
+  const settleGalleryDrag = useCallback(
+    (rawDragX: number, velocityX: number) => {
+      const slideWidth = galleryStageRef.current?.clientWidth || 320;
+      const currIdx = selectedImageIndexRef.current;
+      const targetIdx = decideSwipeTargetIndex({
+        currentIndex: currIdx,
+        totalItems: totalImages,
+        dragX: rawDragX,
+        velocityX,
+        slideWidth,
+      });
+
+      if (targetIdx !== currIdx) {
+        const targetTrackX = (currIdx - targetIdx) * (slideWidth + GALLERY_SLIDE_GAP_PX);
+        animateGalleryTrackTo(
+          targetTrackX,
+          () => {
+            selectedImageIndexRef.current = targetIdx;
+            setSelectedImageIndex(targetIdx);
+            setActiveMediaTab("image");
+          },
+          targetIdx
+        );
+      } else {
+        animateGalleryTrackTo(0, undefined, null);
+      }
+    },
+    [totalImages, animateGalleryTrackTo]
+  );
+
+  // Continuous non-passive touch handler for main image carousel (preserves native vertical page scroll)
+  useEffect(() => {
+    const stage = galleryStageRef.current;
+    if (!stage || activeMediaTab !== "image" || totalImages === 0) return;
+
+    let startX = 0;
+    let startY = 0;
+    let baseOffsetX = 0;
+    let axisIntent: AxisIntent = "none";
+    let maxMove = 0;
+    let isTracking = false;
+    let lastRawDragX = 0;
+    let samples: Array<{ x: number; t: number }> = [];
+
+    const computeVelocity = () => {
+      if (samples.length < 2) return 0;
+      const latest = samples[samples.length - 1];
+      const cutoff = latest.t - 90;
+      let base = samples[0];
+      for (let i = samples.length - 1; i >= 0; i--) {
+        if (samples[i].t <= cutoff) {
+          base = samples[i];
+          break;
+        }
+      }
+      const dt = latest.t - base.t;
+      return dt > 4 ? (latest.x - base.x) / dt : 0;
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length !== 1) {
+        isTracking = false;
+        return;
+      }
+
+      const stageW = stage.clientWidth || 320;
+      const pending = galleryPendingTargetRef.current;
+      cancelGalleryAnimations();
+      if (pending !== null && pending !== selectedImageIndexRef.current) {
+        const deltaIndex = pending - selectedImageIndexRef.current;
+        const shiftedX = galleryOffsetXRef.current + deltaIndex * (stageW + GALLERY_SLIDE_GAP_PX);
+        selectedImageIndexRef.current = pending;
+        setSelectedImageIndex(pending);
+        applyGalleryTrackX(shiftedX);
+      }
+
+      const t = e.touches[0];
+      startX = t.clientX;
+      startY = t.clientY;
+      baseOffsetX = galleryOffsetXRef.current;
+      axisIntent = "none";
+      maxMove = 0;
+      lastRawDragX = baseOffsetX;
+      isTracking = true;
+      suppressGalleryClickRef.current = false;
+      samples = [{ x: baseOffsetX, t: performance.now() }];
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (!isTracking || e.touches.length !== 1) return;
+      const t = e.touches[0];
+      const dx = t.clientX - startX;
+      const dy = t.clientY - startY;
+      maxMove = Math.max(maxMove, Math.hypot(dx, dy));
+
+      if (axisIntent === "none") {
+        axisIntent = detectAxisIntent(dx, dy);
+        if (axisIntent === "vertical") {
+          // Immediately yield to natural vertical page scrolling
+          isTracking = false;
+          if (galleryOffsetXRef.current !== 0) {
+            animateGalleryTrackTo(0, undefined, null);
+          }
+          return;
+        }
+      }
+
+      if (axisIntent === "horizontal") {
+        if (e.cancelable) e.preventDefault();
+        const rawDragX = baseOffsetX + dx;
+        lastRawDragX = rawDragX;
+        const elastic = computeElasticOffsets({
+          dx: rawDragX,
+          dy: 0,
+          currentIndex: selectedImageIndexRef.current,
+          totalItems: totalImages,
+          maxBoundaryResistance: BOUNDARY_MAX_RESISTANCE_PX,
+          maxVerticalElastic: 0,
+        });
+        samples.push({ x: rawDragX, t: performance.now() });
+        if (samples.length > 8) samples.shift();
+        scheduleGalleryTrackX(elastic.x);
+      }
+    };
+
+    const onTouchEnd = () => {
+      if (!isTracking && axisIntent !== "horizontal") {
+        if (maxMove > TAP_MAX_MOVEMENT_PX) {
+          suppressGalleryClickRef.current = true;
+          window.setTimeout(() => {
+            suppressGalleryClickRef.current = false;
+          }, 350);
+        }
+        return;
+      }
+
+      if (axisIntent === "horizontal" || maxMove > TAP_MAX_MOVEMENT_PX) {
+        suppressGalleryClickRef.current = true;
+        window.setTimeout(() => {
+          suppressGalleryClickRef.current = false;
+        }, 350);
+        settleGalleryDrag(lastRawDragX, computeVelocity());
+      } else if (galleryOffsetXRef.current !== 0) {
+        animateGalleryTrackTo(0, undefined, null);
+      }
+
+      isTracking = false;
+    };
+
+    stage.addEventListener("touchstart", onTouchStart, { passive: true });
+    stage.addEventListener("touchmove", onTouchMove, { passive: false });
+    stage.addEventListener("touchend", onTouchEnd, { passive: true });
+    stage.addEventListener("touchcancel", onTouchEnd, { passive: true });
+
+    return () => {
+      stage.removeEventListener("touchstart", onTouchStart);
+      stage.removeEventListener("touchmove", onTouchMove);
+      stage.removeEventListener("touchend", onTouchEnd);
+      stage.removeEventListener("touchcancel", onTouchEnd);
+      cancelGalleryAnimations();
+    };
+  }, [
+    activeMediaTab,
+    totalImages,
+    applyGalleryTrackX,
+    scheduleGalleryTrackX,
+    animateGalleryTrackTo,
+    cancelGalleryAnimations,
+    settleGalleryDrag,
+  ]);
+
+  const handleGalleryMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || activeMediaTab !== "image" || totalImages === 0) return;
+
+    const startX = e.clientX;
+    const baseOffsetX = galleryOffsetXRef.current;
+    let maxDrag = 0;
+    let lastRawX = baseOffsetX;
+    const samples: Array<{ x: number; t: number }> = [{ x: baseOffsetX, t: performance.now() }];
+
+    cancelGalleryAnimations();
+    isGalleryMouseDraggingRef.current = false;
+
+    const handleMouseMove = (moveEvent: MouseEvent) => {
+      const dx = moveEvent.clientX - startX;
+      maxDrag = Math.max(maxDrag, Math.abs(dx));
+      if (!isGalleryMouseDraggingRef.current && maxDrag <= TAP_MAX_MOVEMENT_PX) {
+        return;
+      }
+      isGalleryMouseDraggingRef.current = true;
+      const rawX = baseOffsetX + dx;
+      lastRawX = rawX;
+      const elastic = computeElasticOffsets({
+        dx: rawX,
+        dy: 0,
+        currentIndex: selectedImageIndexRef.current,
+        totalItems: totalImages,
+        maxBoundaryResistance: BOUNDARY_MAX_RESISTANCE_PX,
+        maxVerticalElastic: 0,
+      });
+      samples.push({ x: rawX, t: performance.now() });
+      if (samples.length > 8) samples.shift();
+      scheduleGalleryTrackX(elastic.x);
+    };
+
+    const handleMouseUp = () => {
+      window.removeEventListener("mousemove", handleMouseMove);
+      window.removeEventListener("mouseup", handleMouseUp);
+
+      if (isGalleryMouseDraggingRef.current || maxDrag > TAP_MAX_MOVEMENT_PX) {
+        suppressGalleryClickRef.current = true;
+        window.setTimeout(() => {
+          suppressGalleryClickRef.current = false;
+        }, 100);
+
+        let velocityX = 0;
+        if (samples.length >= 2) {
+          const latest = samples[samples.length - 1];
+          const cutoff = latest.t - 90;
+          let base = samples[0];
+          for (let i = samples.length - 1; i >= 0; i--) {
+            if (samples[i].t <= cutoff) {
+              base = samples[i];
+              break;
+            }
+          }
+          const dt = latest.t - base.t;
+          if (dt > 4) velocityX = (latest.x - base.x) / dt;
+        }
+        settleGalleryDrag(lastRawX, velocityX);
+      }
+      isGalleryMouseDraggingRef.current = false;
+    };
+
+    window.addEventListener("mousemove", handleMouseMove);
+    window.addEventListener("mouseup", handleMouseUp);
+  };
+
+  const handleGalleryClick = () => {
+    if (activeMediaTab !== "image" || suppressGalleryClickRef.current) return;
+    setIsPresentationOpen(true);
+  };
+
+  const handleGalleryKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (activeMediaTab !== "image") return;
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      setIsPresentationOpen(true);
+    } else if (e.key === "ArrowLeft" && totalImages > 1) {
+      e.preventDefault();
+      setSelectedImageIndex((prev) => (prev > 0 ? prev - 1 : totalImages - 1));
+    } else if (e.key === "ArrowRight" && totalImages > 1) {
+      e.preventDefault();
+      setSelectedImageIndex((prev) => (prev < totalImages - 1 ? prev + 1 : 0));
+    }
   };
 
   if (loading) {
@@ -382,19 +716,59 @@ export default function ProductDetailPage({
           <div className="lg:col-span-7 space-y-4">
             {/* Main Image/Video Container with Fixed 4:3 Aspect Ratio */}
             <div
-              className="relative w-full aspect-[4/3] bg-slate-50/90 rounded-2xl border border-slate-200/80 overflow-hidden select-none shrink-0"
-              style={{ aspectRatio: "4 / 3", width: "100%" }}
-              onTouchStart={handleTouchStart}
-              onTouchEnd={handleTouchEnd}
+              ref={galleryStageRef}
+              role={activeMediaTab === "image" && activeImage ? "button" : undefined}
+              tabIndex={activeMediaTab === "image" && activeImage ? 0 : undefined}
+              aria-label={
+                activeMediaTab === "image" && activeImage
+                  ? `Open ${product.name} image ${selectedImageIndex + 1} in presentation mode`
+                  : undefined
+              }
+              className={`relative w-full aspect-[4/3] bg-slate-50/90 rounded-2xl border border-slate-200/80 overflow-hidden select-none shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+                activeMediaTab === "image" && activeImage ? "cursor-zoom-in" : ""
+              }`}
+              style={{
+                aspectRatio: "4 / 3",
+                width: "100%",
+                touchAction: activeMediaTab === "image" ? "pan-y" : "auto",
+              }}
+              onMouseDown={handleGalleryMouseDown}
+              onClick={handleGalleryClick}
+              onKeyDown={handleGalleryKeyDown}
             >
               {activeMediaTab === "image" ? (
                 activeImage ? (
-                  <img
-                    key={activeImage.id || selectedImageIndex}
-                    src={getOptimizedImageUrl(activeImage.url, IMAGE_PROFILES.detail)}
-                    alt={activeImage.altText || product.name}
-                    className="absolute inset-0 w-full h-full object-contain p-4 sm:p-6 drop-shadow-sm transition-all duration-300"
-                  />
+                  <div
+                    ref={galleryTrackRef}
+                    className="relative w-full h-full will-change-transform"
+                    style={{ transform: "translate3d(0px, 0px, 0px)" }}
+                  >
+                    {[-1, 0, 1].map((offset) => {
+                      const idx = selectedImageIndex + offset;
+                      if (idx < 0 || idx >= totalImages) return null;
+                      const slideImg = images[idx];
+                      return (
+                        <div
+                          key={slideImg.id || idx}
+                          className="absolute inset-0 flex items-center justify-center p-4 sm:p-6"
+                          style={{
+                            transform:
+                              offset === 0
+                                ? "none"
+                                : `translate3d(calc(${offset * 100}% + ${offset * GALLERY_SLIDE_GAP_PX}px), 0, 0)`,
+                          }}
+                        >
+                          <img
+                            src={getOptimizedImageUrl(slideImg.url, IMAGE_PROFILES.detail)}
+                            alt={slideImg.altText || product.name}
+                            draggable={false}
+                            decoding="async"
+                            className="w-full h-full object-contain drop-shadow-sm select-none pointer-events-none"
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
                 ) : (
                   <div className="absolute inset-0 flex flex-col items-center justify-center text-slate-300 gap-2 p-4 sm:p-6">
                     <Package className="w-16 h-16 stroke-[1.2] text-slate-300" />
@@ -419,57 +793,25 @@ export default function ProductDetailPage({
 
               {/* Image Counter Badge */}
               {activeMediaTab === "image" && totalImages > 1 && (
-                <div className="absolute bottom-3 left-3 px-2.5 py-1 rounded-full bg-slate-900/70 text-white text-[11px] font-medium backdrop-blur-xs">
+                <div className="absolute bottom-3 left-3 px-2.5 py-1 rounded-full bg-slate-900/70 text-white text-[11px] font-medium backdrop-blur-xs pointer-events-none">
                   {selectedImageIndex + 1} / {totalImages}
                 </div>
               )}
-
-              {/* Prev / Next Arrows (Visible for multiple images) */}
-              {activeMediaTab === "image" && totalImages > 1 && (
-                <>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handlePrevImage();
-                    }}
-                    className="absolute left-3 top-1/2 -translate-y-1/2 p-2 rounded-full bg-white/90 hover:bg-white text-slate-700 shadow-md border border-slate-200/80 transition cursor-pointer"
-                    title="Previous Image"
-                  >
-                    <ChevronLeft className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleNextImage();
-                    }}
-                    className="absolute right-3 top-1/2 -translate-y-1/2 p-2 rounded-full bg-white/90 hover:bg-white text-slate-700 shadow-md border border-slate-200/80 transition cursor-pointer"
-                    title="Next Image"
-                  >
-                    <ChevronRight className="w-4 h-4" />
-                  </button>
-                </>
-              )}
-
-              {/* Fullscreen Icon Button */}
-              <button
-                type="button"
-                onClick={() => setIsPresentationOpen(true)}
-                className="absolute top-3 right-3 p-2 bg-white/90 hover:bg-white text-slate-700 rounded-xl border border-slate-200 shadow-2xs transition cursor-pointer"
-                title="Full-screen presentation mode"
-              >
-                <Maximize2 className="w-4 h-4" />
-              </button>
             </div>
 
             {/* Media Thumbnails Strip (Consistent Sizing) */}
             {(images.length > 1 || videos.length > 0) && (
-              <div className="flex items-center gap-2.5 overflow-x-auto py-1">
+              <div
+                ref={galleryThumbStripRef}
+                className="flex items-center gap-2.5 overflow-x-auto py-1"
+              >
                 {/* Images */}
                 {images.map((img, idx) => (
                   <button
                     key={img.id}
+                    ref={(el) => {
+                      galleryThumbRefs.current[idx] = el;
+                    }}
                     type="button"
                     onClick={() => {
                       setSelectedImageIndex(idx);
@@ -482,7 +824,9 @@ export default function ProductDetailPage({
                   >
                     <img
                       src={getOptimizedImageUrl(img.url, IMAGE_PROFILES.thumbnail)}
-                      alt="thumb"
+                      alt={img.altText || `${product.name} thumbnail ${idx + 1}`}
+                      loading="lazy"
+                      draggable={false}
                       className="w-full h-full object-contain"
                     />
                   </button>
@@ -945,6 +1289,23 @@ export default function ProductDetailPage({
         isOpen={isPresentationOpen}
         onClose={() => setIsPresentationOpen(false)}
         product={product}
+        initialMediaIndex={
+          activeMediaTab === "video"
+            ? images.length + selectedVideoIndex
+            : selectedImageIndex
+        }
+        onMediaIndexChange={(idx) => {
+          if (idx < images.length) {
+            setSelectedImageIndex(idx);
+            setActiveMediaTab("image");
+          } else if (videos.length > 0) {
+            const vidIdx = Math.min(videos.length - 1, idx - images.length);
+            if (vidIdx >= 0) {
+              setSelectedVideoIndex(vidIdx);
+              setActiveMediaTab("video");
+            }
+          }
+        }}
       />
 
       {/* Mark as Sold Modal */}
